@@ -18,6 +18,10 @@ const { workerFn } = useWebWorkerFn(() => {
 })
 ```
 
+Multiple calls to `workerFn` are queued and executed one at a time in the order they were made.
+The returned promise is rejected when the current job fails, times out, or is stopped with `workerTerminate`.
+Stopping only cancels the current job; queued calls continue to run.
+
 ### With dependencies
 
 ```ts {7-9}

@@ -37,6 +37,14 @@ export interface UseWebWorkerFnReturn<T extends (...fnArgs: any[]) => any> {
   workerTerminate: (status?: WebWorkerStatus) => void
 }
 
+interface WorkerJob<T extends (...fnArgs: any[]) => any> {
+  args: Parameters<T>
+  promise: Promise<ReturnType<T>>
+  resolve: (result: ReturnType<T>) => void
+  reject: (result?: any) => void
+  settled: boolean
+}
+
 /**
  * Run expensive function without blocking the UI, using a simple syntax that makes use of Promise.
  *
@@ -53,81 +61,171 @@ export function useWebWorkerFn<T extends (...fnArgs: any[]) => any>(fn: T, optio
   } = options
 
   let worker: (Worker & { _url?: string }) | undefined
+  let currentJob: WorkerJob<T> | undefined
+  let timeoutId: ReturnType<typeof setTimeout> | undefined
+  let disposed = false
+  const queue: WorkerJob<T>[] = []
   const workerStatus = shallowRef<WebWorkerStatus>('PENDING')
-  const promise = shallowRef<({ reject?: (result: ReturnType<T> | ErrorEvent) => void, resolve?: (result: ReturnType<T>) => void })>({})
-  const timeoutId = shallowRef<number>()
+  const timerHost = window ?? globalThis
+  const setTimer = timerHost.setTimeout.bind(timerHost) as typeof setTimeout
+  const clearTimer = timerHost.clearTimeout.bind(timerHost) as typeof clearTimeout
 
-  const workerTerminate = (status: WebWorkerStatus = 'PENDING') => {
-    if (worker && worker._url && window) {
-      worker.terminate()
-      URL.revokeObjectURL(worker._url)
-      promise.value = {}
-      worker = undefined
-      window.clearTimeout(timeoutId.value)
-      workerStatus.value = status
+  const createTerminatedError = (status: WebWorkerStatus) => new Error(`[useWebWorkerFn] worker terminated with status: ${status}`)
+
+  const clearCurrentTimeout = () => {
+    if (timeoutId !== undefined) {
+      clearTimer(timeoutId)
+      timeoutId = undefined
     }
   }
 
-  workerTerminate()
+  const terminateWorker = () => {
+    if (worker) {
+      worker.terminate()
+      if (worker._url)
+        URL.revokeObjectURL(worker._url)
+      worker = undefined
+    }
+    clearCurrentTimeout()
+  }
 
-  tryOnScopeDispose(workerTerminate)
+  let finishCurrentJob: (job: WorkerJob<T>, status: WebWorkerStatus, settle: () => void) => void
+  let startNextJob: () => void
 
-  const generateWorker = () => {
+  const generateWorker = (job: WorkerJob<T>) => {
     const blobUrl = createWorkerBlobUrl(fn, dependencies, localDependencies)
     const newWorker: Worker & { _url?: string } = new Worker(blobUrl)
     newWorker._url = blobUrl
 
     newWorker.onmessage = (e: MessageEvent) => {
-      const { resolve = () => { }, reject = () => { } } = promise.value
+      if (currentJob !== job)
+        return
+
       const [status, result] = e.data as [WebWorkerStatus, ReturnType<T>]
 
-      switch (status) {
-        case 'SUCCESS':
-          resolve(result)
-          workerTerminate(status)
-          break
-        default:
-          reject(result)
-          workerTerminate('ERROR')
-          break
-      }
+      if (status === 'SUCCESS')
+        finishCurrentJob(job, status, () => job.resolve(result))
+      else
+        finishCurrentJob(job, 'ERROR', () => job.reject(result))
     }
 
     newWorker.onerror = (e: ErrorEvent) => {
-      const { reject = () => { } } = promise.value
-      e.preventDefault()
-      reject(e)
-      workerTerminate('ERROR')
+      if (currentJob !== job)
+        return
+
+      e.preventDefault?.()
+      finishCurrentJob(job, 'ERROR', () => job.reject(e))
     }
 
-    if (timeout) {
-      timeoutId.value = setTimeout(workerTerminate, timeout, 'TIMEOUT_EXPIRED') as any
-    }
     return newWorker
   }
 
-  const callWorker = (...fnArgs: Parameters<T>) => new Promise<ReturnType<T>>((resolve, reject) => {
-    promise.value = {
-      resolve,
-      reject,
-    }
-    worker?.postMessage([[...fnArgs]])
+  finishCurrentJob = (job, status, settle) => {
+    if (currentJob !== job)
+      return
 
+    currentJob = undefined
+    terminateWorker()
+    workerStatus.value = status
+
+    if (!job.settled) {
+      job.settled = true
+      settle()
+    }
+
+    startNextJob()
+  }
+
+  startNextJob = () => {
+    if (disposed || currentJob)
+      return
+
+    const job = queue.shift()
+    if (!job)
+      return
+
+    currentJob = job
     workerStatus.value = 'RUNNING'
-  })
+
+    try {
+      worker = generateWorker(job)
+
+      if (timeout) {
+        timeoutId = setTimer(() => {
+          finishCurrentJob(job, 'TIMEOUT_EXPIRED', () => job.reject(createTerminatedError('TIMEOUT_EXPIRED')))
+        }, timeout)
+      }
+
+      worker.postMessage([[...job.args]])
+    }
+    catch (error) {
+      finishCurrentJob(job, 'ERROR', () => job.reject(error))
+    }
+  }
 
   const workerFn = (...fnArgs: Parameters<T>) => {
-    if (workerStatus.value === 'RUNNING') {
-      console.error(
-        '[useWebWorkerFn] You can only run one instance of the worker at a time.',
-      )
-      /* eslint-disable-next-line prefer-promise-reject-errors */
-      return Promise.reject()
+    let resolve!: (result: ReturnType<T>) => void
+    let reject!: (result?: any) => void
+    const promise = new Promise<ReturnType<T>>((_resolve, _reject) => {
+      resolve = _resolve
+      reject = _reject
+    })
+    const job: WorkerJob<T> = {
+      args: fnArgs,
+      promise,
+      resolve,
+      reject,
+      settled: false,
     }
 
-    worker = generateWorker()
-    return callWorker(...fnArgs)
+    if (disposed) {
+      job.settled = true
+      reject(createTerminatedError('PENDING'))
+      return promise
+    }
+
+    queue.push(job)
+    startNextJob()
+
+    return promise
   }
+
+  const workerTerminate = (status: WebWorkerStatus = 'PENDING') => {
+    const job = currentJob
+    if (!job) {
+      startNextJob()
+      return
+    }
+
+    finishCurrentJob(job, status, () => job.reject(createTerminatedError(status)))
+  }
+
+  tryOnScopeDispose(() => {
+    if (disposed)
+      return
+
+    disposed = true
+    const hadActiveWorker = !!currentJob || !!worker
+    const job = currentJob
+
+    currentJob = undefined
+    terminateWorker()
+    if (hadActiveWorker)
+      workerStatus.value = 'PENDING'
+
+    if (job && !job.settled) {
+      job.settled = true
+      job.reject(createTerminatedError('PENDING'))
+    }
+
+    while (queue.length) {
+      const queuedJob = queue.shift()!
+      if (!queuedJob.settled) {
+        queuedJob.settled = true
+        queuedJob.reject(createTerminatedError('PENDING'))
+      }
+    }
+  })
 
   return {
     workerFn,

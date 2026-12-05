@@ -27,8 +27,13 @@ async function baseSort() {
 async function workerSort() {
   data.value = null
   await nextTick()
-  data.value = await workerFn()
-  runner.value = 'Worker'
+  try {
+    data.value = await workerFn()
+    runner.value = 'Worker'
+  }
+  catch {
+    runner.value = ''
+  }
 }
 </script>
 
